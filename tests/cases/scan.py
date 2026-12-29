@@ -38,6 +38,33 @@ def standalone_to_cluster():
     _test_scan(src, dst)
 
 
+def _test_scan_off_reply(dst):
+    src = h.Redis()
+    pipe = src.pipeline()
+    for i in range(5000):
+        pipe.set(f"key:{i}", f"value:{i}")
+    pipe.execute()
+
+    opts = h.ShakeOpts.create_scan_opts(src, dst)
+    opts["redis_writer"]["off_reply"] = True
+    opts["advanced"] = {"rdb_restore_command_behavior": "rewrite"}
+    h.Shake.run_once(opts)
+
+    pybbt.ASSERT_EQ(dst.dbsize(), 5000)
+
+
+@pybbt.case()
+def off_reply_to_standalone():
+    _test_scan_off_reply(h.Redis())
+
+
+@pybbt.case()
+def off_reply_to_cluster():
+    if h.REDIS_SERVER_VERSION < 3.0:
+        return
+    _test_scan_off_reply(h.Cluster())
+
+
 @pybbt.case()
 def cluster_to_standalone():
     if h.REDIS_SERVER_VERSION < 3.0:

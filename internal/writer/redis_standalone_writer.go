@@ -31,6 +31,9 @@ type RedisWriterOptions struct {
 
 const writerIOTimeout = 60 * time.Second
 
+// With off_reply the target stays silent until it has worked through all buffered data, which takes minutes on a slow line.
+const finalReplyTimeout = 10 * time.Minute
+
 type redisStandaloneWriter struct {
 	ctx     context.Context
 	address string
@@ -71,11 +74,39 @@ func NewRedisStandaloneWriter(ctx context.Context, opts *RedisWriterOptions) Wri
 }
 
 func (w *redisStandaloneWriter) Close() {
-	if !w.offReply {
-		close(w.ch)
-		w.chWg.Wait()
-		close(w.chWaitReply)
-		w.chWaitWg.Wait()
+	close(w.ch)
+	w.chWg.Wait()
+	if w.offReply {
+		w.waitTargetProcessed()
+		return
+	}
+	close(w.chWaitReply)
+	w.chWaitWg.Wait()
+}
+
+// waitTargetProcessed returns once the target has executed everything sent before it, because the
+// commands of one connection run in order. Whether those commands succeeded stays unknown with off_reply.
+func (w *redisStandaloneWriter) waitTargetProcessed() {
+	const marker = "redis-shake-end"
+	log.Infof("[%s] everything is sent, waiting for the target to process it (at most %s without any reply)", w.stat.Name, finalReplyTimeout)
+	w.client.SetTimeout(finalReplyTimeout)
+	w.client.Send("CLIENT", "REPLY", "ON")
+	// Some proxies do not return the text of PING, and an ACL user may lack ECHO: one marker is enough.
+	w.client.Send("PING", marker)
+	w.client.Send("ECHO", marker)
+	var lastRefusal error
+	for {
+		reply, err := w.client.Receive()
+		var refusal proto.RedisError
+		if errors.As(err, &refusal) {
+			lastRefusal = err
+		} else if err != nil {
+			log.Panicf("[%s] target did not confirm the last commands. error=[%v], last refusal=[%v]", w.stat.Name, err, lastRefusal)
+		}
+		// Targets without CLIENT REPLY (Redis < 3.2, some proxies) answered every command: skip those answers.
+		if reply == marker {
+			return
+		}
 	}
 }
 
