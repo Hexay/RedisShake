@@ -93,37 +93,48 @@ func (w *fileWriter) processWrite(ctx context.Context) {
 		log.Panicf("create file failed: %v", err)
 		return
 	}
-	defer file.Close()
 	writer := bufio.NewWriter(file)
 	for {
 		select {
 		case <-ctx.Done():
 			// do nothing until w.ch is closed
 		case <-ticker.C:
-			writer.Flush()
+			w.checkWrite(writer.Flush())
 		case e, ok := <-w.ch:
 			if !ok {
+				w.checkWrite(writer.Flush())
+				w.checkWrite(file.Close())
 				w.chWg.Done()
-				writer.Flush()
 				return
 			}
 			w.stat.EntryCount++
-			w.writeEntry(writer, e)
+			w.checkWrite(w.writeEntry(writer, e))
 		}
 	}
 }
 
-func (w *fileWriter) writeEntry(writer *bufio.Writer, e *entry.Entry) {
+func (w *fileWriter) checkWrite(err error) {
+	if err != nil {
+		log.Panicf("write file failed, the file is incomplete. path=[%s], error=[%v]", w.path, err)
+	}
+}
+
+func (w *fileWriter) writeEntry(writer *bufio.Writer, e *entry.Entry) error {
+	var line []byte
 	switch w.fileType {
 	case CMD:
-		writer.WriteString(strings.Join(e.Argv, " ") + "\n")
+		line = []byte(strings.Join(e.Argv, " ") + "\n")
 	case AOF:
-		writer.Write(e.Serialize())
+		line = e.Serialize()
 	case JSON:
 		// compute SerializeSize for json result
 		e.Serialize()
-		json, _ := json.Marshal(e)
-		writer.Write(json)
-		writer.WriteString("\n")
+		encoded, err := json.Marshal(e)
+		if err != nil {
+			return err
+		}
+		line = append(encoded, '\n')
 	}
+	_, err := writer.Write(line)
+	return err
 }
